@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import threading
 
@@ -37,10 +38,18 @@ def claude_identity():
     return (row["email"], row["orgId"]) if row["loggedIn"] is True else None
 
 
-def codex_identity():
+def kill_group(proc):
+    """Stop the probe and its children. A launcher's child would keep the pipe open."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        pass  # Already gone.
+
+
+def codex_identity(timeout=25):
     with subprocess.Popen(["codex", "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                          stderr=subprocess.DEVNULL, text=True, encoding="utf-8") as proc:
-        timer = threading.Timer(25, proc.kill)
+                          stderr=subprocess.DEVNULL, text=True, encoding="utf-8", start_new_session=True) as proc:
+        timer = threading.Timer(timeout, kill_group, [proc])
         timer.start()
         try:
             def ask(number, method, params):
@@ -57,7 +66,7 @@ def codex_identity():
             return row["account"]["email"], row["workspaceRouting"]["chatgptAccountId"]
         finally:
             timer.cancel()
-            proc.kill()
+            kill_group(proc)
 
 
 def antigravity_identity():
@@ -70,11 +79,12 @@ def measured_identity(agent, data):
     """Identity behind the desktop reading, or None if it cannot be established."""
     meta = data["rateLimits"][agent]["usageMetadata"]
     reading = meta["readingAccount"]
-    if reading["runtime"] != "host":
+    if reading["runtime"] != "host" or reading["wslDistro"] is not None:
         return None
     if agent == "antigravity":
         account = meta["account"]
-        return (account["email"],) if account["id"] == reading["accountId"] else None
+        known = isinstance(account["id"], str) and account["id"].strip()
+        return (account["email"],) if known and account["id"] == reading["accountId"] else None
     group = data[agent]
     if reading["accountId"] is not None or group["activeAccountId"] is not None:
         return None  # An Orca-managed account, not the Windows sign-in compared below.
@@ -87,9 +97,11 @@ IDENTITIES = dict(claude=claude_identity, codex=codex_identity, antigravity=anti
 
 
 def same(left, right):
+    """Compare (email, *ids). Only the email ignores case."""
     return (bool(left) and bool(right) and len(left) == len(right)
             and all(isinstance(x, str) and x.strip() for x in (*left, *right))
-            and [x.strip().casefold() for x in left] == [x.strip().casefold() for x in right])
+            and left[0].strip().casefold() == right[0].strip().casefold()
+            and [x.strip() for x in left[1:]] == [x.strip() for x in right[1:]])
 
 
 def attempt(function, *args):

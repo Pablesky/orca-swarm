@@ -3,6 +3,8 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -50,7 +52,7 @@ class Bridge(unittest.TestCase):
 
     def test_managed_or_foreign_reading_is_omitted(self):
         for agent in ALL:
-            for change in (dict(accountId="managed"), dict(runtime="wsl")):
+            for change in (dict(accountId="managed"), dict(runtime="wsl"), dict(wslDistro="Ubuntu")):
                 data = copy.deepcopy(DESKTOP)
                 data["rateLimits"][agent]["usageMetadata"]["readingAccount"].update(change)
                 with self.subTest(agent=agent, change=change):
@@ -59,6 +61,18 @@ class Bridge(unittest.TestCase):
             data = copy.deepcopy(DESKTOP)
             data[agent]["activeAccountId"] = "managed"
             self.assertNotIn(agent, self.read(data))
+
+    def test_antigravity_needs_a_real_account_id(self):
+        for value in (None, "", " "):
+            data = copy.deepcopy(DESKTOP)
+            meta = data["rateLimits"]["antigravity"]["usageMetadata"]
+            meta["account"]["id"] = meta["readingAccount"]["accountId"] = value
+            with self.subTest(value=value):
+                self.assertEqual(set(self.read(data)), set(ALL) - {"antigravity"})
+
+    def test_only_the_email_ignores_case(self):
+        self.assertIn("codex", self.read(here=dict(HERE, codex=("ME@example.com", "acct"))))
+        self.assertNotIn("codex", self.read(here=dict(HERE, codex=("me@example.com", "ACCT"))))
 
     def test_missing_desktop_data_fails_closed(self):
         self.assertEqual(self.read(OSError("no interop")), {})
@@ -70,6 +84,29 @@ class Bridge(unittest.TestCase):
         self.source.assert_not_called()
         self.assertEqual(self.read(agents=["other"]), {})
         self.source.assert_not_called()
+
+
+class CodexIdentity(unittest.TestCase):
+    def run_fake(self, script, timeout):
+        with tempfile.TemporaryDirectory() as folder:
+            fake = Path(folder) / "codex"
+            fake.write_text("#!/bin/sh\n" + script)
+            fake.chmod(0o755)
+            with patch.dict(os.environ, PATH=folder + os.pathsep + os.environ["PATH"]):
+                start = time.monotonic()
+                return wsl_quota.attempt(wsl_quota.codex_identity, timeout), time.monotonic() - start
+
+    def test_answer_is_read(self):
+        account = '{"id":2,"result":{"account":{"email":"me@example.com"},"workspaceRouting":{"chatgptAccountId":"acct"}}}'
+        script = "read a; echo '{\"id\":1,\"result\":{}}'; read b; read c; echo '" + account + "'; sleep 20\n"
+        result, seconds = self.run_fake(script, 10)
+        self.assertEqual(result, ("me@example.com", "acct"))
+        self.assertLess(seconds, 9)
+
+    def test_timeout_stops_a_launcher_with_a_silent_child(self):
+        result, seconds = self.run_fake("sleep 20\nexit 0\n", 1)
+        self.assertIsNone(result)
+        self.assertLess(seconds, 9)
 
 
 class AntigravityIdentity(unittest.TestCase):
